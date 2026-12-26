@@ -6,6 +6,9 @@ import { validateUpload, scanBytes, newKey } from "../storage";
 import { sha256 } from "../crypto";
 import { audit } from "../audit";
 import { normaliseEmail } from "../config";
+import { buildReportForm } from "../report-form";
+import { renderReportPdf } from "../report-pdf";
+import { registerCampus } from "./campus";
 import { STAGES, PATHWAYS, HOME_HABITS, CAUTION, LEVEL_MEANING, SOURCES } from "../pathways-content";
 
 const STAFF = ["school_admin", "assessment_lead", "teacher"] as const;
@@ -52,9 +55,21 @@ export function registerSchoolLife(app: Hono<{ Variables: Vars }>, d: Deps) {
     const e = await enrol(l.id);
     return { learnerId: l.id, schoolId: l.school_id, streamId: e?.stream_id ?? null, gradeCode: e?.grade_code ?? null, viewer: "learner", firstName: l.first_name };
   };
+  // Admin switches (school_features). A missing row means the module is on.
+  const MODULE_OF: [string, string][] = [["/report-form.pdf", "exams"], ["/exams", "exams"], ["/materials", "materials"], ["/timetable", "timetable"], ["/attendance", "attendance"], ["/notices", "notices"], ["/pathways", "pathways"], ["/fees", "fees"], ["/letters", "letters"], ["/report-form", "exams"], ["/ask", "assistant"], ["/boarding", "boarding"], ["/clubs", "clubs"], ["/portfolio", "portfolio"], ["/clearance", "clearance"], ["/seating", "seating"]];
+  const audienceOf = (x: Ctx) => (x.viewer === "guardian" ? "parent" : "learner");
+  const moduleMap = async (x: Ctx) => {
+    const m: Record<string, boolean> = Object.fromEntries(["progress", "exams", "materials", "timetable", "attendance", "notices", "pathways", "fees", "letters", "assistant", "boarding", "clubs", "portfolio", "clearance", "seating"].map((k) => [k, true]));
+    for (const r of await db.q("SELECT module, enabled FROM school_features WHERE school_id=$1 AND audience=$2", [x.schoolId, audienceOf(x)])) m[r.module] = r.enabled;
+    return m;
+  };
+  const gate = async (suffix: string, x: Ctx) => {
+    const mod = MODULE_OF.find(([k]) => suffix === k || suffix.startsWith(k + "/"))?.[1];
+    if (mod && !(await moduleMap(x))[mod]) throw forbidden("Your school has switched this section off.", "module_off");
+  };
   const both = (suffix: string, fn: (c: C, x: Ctx) => Promise<Response>, opts: { guardianOnly?: boolean } = {}) => {
-    app.get(`/api/parent/children/:lid${suffix}`, requireUser(), async (c) => fn(c, await guardianCtx(c)));
-    if (!opts.guardianOnly) app.get(`/api/learner/me${suffix}`, requireUser(), async (c) => fn(c, await learnerCtx(c)));
+    app.get(`/api/parent/children/:lid${suffix}`, requireUser(), async (c) => { const x = await guardianCtx(c); await gate(suffix, x); return fn(c, x); });
+    if (!opts.guardianOnly) app.get(`/api/learner/me${suffix}`, requireUser(), async (c) => { const x = await learnerCtx(c); await gate(suffix, x); return fn(c, x); });
   };
 
   /* ================= grading schemes ================= */
@@ -510,7 +525,74 @@ export function registerSchoolLife(app: Hono<{ Variables: Vars }>, d: Deps) {
       return db.q(`${slotSql} WHERE sl.school_id=$1 AND sl.academic_year_id=$2 AND sl.stream_id=$3 AND sl.day=$4 ORDER BY p.idx`, [x.schoolId, yr.id, x.streamId, day]);
     })();
     const notices = await db.q(`SELECT a.id, a.title, a.body, a.created_at FROM announcements a WHERE a.school_id=$1 AND a.audience IN ('all',$2) AND (a.stream_id IS NULL OR a.stream_id=$3) AND (a.expires_on IS NULL OR a.expires_on >= current_date) ORDER BY a.created_at DESC LIMIT 3`, [x.schoolId, x.viewer === "guardian" ? "guardians" : "learners", x.streamId]);
-    return c.json({ firstName: x.firstName, dueSoon: mats.filter((m) => m.kind === "assignment" && !m.submission).slice(0, 5), newNotes: mats.filter((m) => m.kind === "note").slice(0, 5), latestExams: exams, today: tt.map(({ teacher_user_id, stream_id, learning_area_id, ...r }) => r), notices });
+    return c.json({ modules: await moduleMap(x), firstName: x.firstName, dueSoon: mats.filter((m) => m.kind === "assignment" && !m.submission).slice(0, 5), newNotes: mats.filter((m) => m.kind === "note").slice(0, 5), latestExams: exams, today: tt.map(({ teacher_user_id, stream_id, learning_area_id, ...r }) => r), notices });
   };
+
+  /* ================= report form, letters, pledges, scoped assistant (guardian or learner) ================= */
+  both("/report-form.pdf", async (c, x) => {
+    const f = await buildReportForm(db, x.schoolId, x.learnerId, c.req.query("term") ? uuid(c.req.query("term"), "term") : null); if (!f) throw notFound();
+    return c.body(new Uint8Array(await renderReportPdf(f)), 200, { "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="report-${f.learner.admission_no}.pdf"`, "Cache-Control": "no-store" });
+  });
+  both("/report-form", async (c, x) => {
+    const f = await buildReportForm(db, x.schoolId, x.learnerId, c.req.query("term") ? uuid(c.req.query("term"), "term") : null);
+    if (!f) throw notFound(); return c.json(f);
+  });
+  both("/terms", async (c, x) => c.json({ terms: await db.q("SELECT t.id, t.name, ay.label AS year FROM terms t JOIN academic_years ay ON ay.id=t.academic_year_id WHERE t.school_id=$1 ORDER BY t.starts_on DESC", [x.schoolId]) }));
+  both("/letters", async (c, x) => c.json({ letters: await db.q(`SELECT id, title, body, signed_by, created_at FROM letters WHERE school_id=$1 AND (learner_id=$2 OR stream_id=$3) ORDER BY created_at DESC LIMIT 50`, [x.schoolId, x.learnerId, x.streamId]) }));
+  const clearance = async (x: Ctx) => {
+    const b = await balance(x.schoolId, x.learnerId);
+    const pledges = await db.q("SELECT id, (amount_cents/100.0)::float AS amount, promised_on, note, status FROM fee_pledges WHERE school_id=$1 AND learner_id=$2 ORDER BY promised_on DESC LIMIT 20", [x.schoolId, x.learnerId]);
+    return { balance: b.balance, cleared: b.balance <= 0, status: b.balance <= 0 ? "cleared" : pledges.some((p) => p.status === "open") ? "balance_with_pledge" : "balance_due", pledges, note: "A record kept by the school. ElimuTecH does not take payments." };
+  };
+  both("/fees/clearance", async (c, x) => c.json(await clearance(x)), { guardianOnly: true });
+
+  // The assistant answers only from this one child's school records, with fixed templates. No AI model, no outside service, no other learner.
+  const assistant = async (c: C, x: Ctx) => {
+    await gate("/ask", x);
+    const q = String((await body(c)).question ?? "").toLowerCase().slice(0, 300), has = (...w: string[]) => w.some((k) => q.includes(k));
+    const name = x.firstName, facts: string[] = [];
+    let answer = "";
+    if (has("exeat", "boarding", "dorm", "roll call", "sick leave")) {
+      const b = await db.one("SELECT boarding FROM learners WHERE id=$1", [x.learnerId]);
+      if (!b?.boarding) answer = `${name} is not registered as a boarder, so there is no boarding record.`;
+      else {
+        const ex = await db.q("SELECT leave_on, return_by, status FROM exeat_requests WHERE learner_id=$1 ORDER BY created_at DESC LIMIT 3", [x.learnerId]);
+        const rc = await db.q("SELECT on_date, status FROM roll_calls WHERE learner_id=$1 AND on_date >= current_date - 7 AND status <> 'present' ORDER BY on_date DESC LIMIT 5", [x.learnerId]);
+        for (const r of ex) facts.push(`Exeat ${String(r.leave_on).slice(0, 10)} to ${String(r.return_by).slice(0, 10)}: ${r.status}`); for (const r of rc) facts.push(`Roll call ${String(r.on_date).slice(0, 10)}: ${r.status}`);
+        answer = facts.length ? `Here is ${name}'s recent boarding record:` : `${name} has no exeat requests and no missed roll calls in the last 7 days.`;
+      }
+    } else if (has("fee", "balance", "owe", "pledge", "pay")) {
+      if (x.viewer !== "guardian") answer = "Fee information is only shown to parents and guardians.";
+      else { const k = await clearance(x); facts.push(`Balance: KES ${k.balance.toFixed(2)}`, ...k.pledges.filter((p) => p.status === "open").map((p) => `Open pledge: KES ${p.amount.toFixed(2)} by ${String(p.promised_on).slice(0, 10)}`)); answer = k.cleared ? `${name}'s fees are cleared on the school's record.` : `${name} has a fee balance of KES ${k.balance.toFixed(2)} on the school's record.`; }
+    } else if (has("exam", "mark", "score", "result", "grade", "perform", "progress", "subject")) {
+      const rows = await db.q(`SELECT e.title, la.name_en AS area, m.score::float AS score, e.out_of::float AS out_of, m.graded_level AS level, m.state FROM exam_marks m JOIN exams e ON e.id=m.exam_id AND e.status='published'
+        JOIN cur_learning_areas la ON la.id=e.learning_area_id WHERE m.learner_id=$1 AND e.school_id=$2 ORDER BY e.exam_date DESC NULLS LAST, e.created_at DESC LIMIT 5`, [x.learnerId, x.schoolId]);
+      for (const r of rows) facts.push(r.state === "scored" ? `${r.area} — ${r.title}: ${r.score}/${r.out_of}${r.level ? ` (${r.level})` : ""}` : `${r.area} — ${r.title}: ${r.state === "absent" ? "absent, no score" : "no score recorded"}`);
+      answer = rows.length ? `Here are ${name}'s most recent published exam results. These are the school's own results, not national ones.` : `No exam results have been published for ${name} yet.`;
+    } else if (has("attend", "absent", "present", "late", "school today")) {
+      const a = await db.q("SELECT status, count(*)::int AS n FROM attendance WHERE learner_id=$1 AND on_date >= current_date - 30 GROUP BY status", [x.learnerId]);
+      for (const r of a) facts.push(`${r.status}: ${r.n} day(s) in the last 30 days`);
+      answer = a.length ? `This is ${name}'s recorded attendance for the last 30 days.` : `No attendance has been recorded for ${name} in the last 30 days.`;
+    } else if (has("timetable", "lesson", "today", "tomorrow", "schedule", "class")) {
+      const day = Math.min(Math.max(new Date().getDay(), 1), 5), yr = await db.one("SELECT ay.id FROM academic_years ay JOIN timetable_status ts ON ts.academic_year_id=ay.id AND ts.published_at IS NOT NULL WHERE ay.school_id=$1 ORDER BY ay.starts_on DESC LIMIT 1", [x.schoolId]);
+      const rows = yr && x.streamId ? await db.q(`SELECT p.label, to_char(p.starts_at,'HH24:MI') AS at, la.name_en AS area FROM timetable_slots sl JOIN timetable_periods p ON p.id=sl.period_id JOIN cur_learning_areas la ON la.id=sl.learning_area_id WHERE sl.academic_year_id=$1 AND sl.stream_id=$2 AND sl.day=$3 ORDER BY p.idx`, [yr.id, x.streamId, day]) : [];
+      for (const r of rows) facts.push(`${r.at} ${r.area}`);
+      answer = rows.length ? `${name}'s lessons for ${["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][new Date().getDay()]} (or Monday at weekends):` : "No published timetable is available for this day.";
+    } else if (has("assignment", "homework", "due", "note")) {
+      const m = (await materialsFor(x)).filter((r) => r.kind === "assignment" && !r.submission).slice(0, 5);
+      for (const r of m) facts.push(`${r.title}${r.dueOn ? ` (due ${String(r.dueOn).slice(0, 10)})` : ""}`);
+      answer = m.length ? `${name} has these assignments still to hand in:` : `${name} has no assignments waiting.`;
+    } else if (has("letter", "notice", "announce", "message")) {
+      const n = await db.q("SELECT title FROM announcements WHERE school_id=$1 AND audience IN ('all',$2) AND (expires_on IS NULL OR expires_on >= current_date) ORDER BY created_at DESC LIMIT 3", [x.schoolId, x.viewer === "guardian" ? "guardians" : "learners"]);
+      const l = await db.q("SELECT title FROM letters WHERE school_id=$1 AND (learner_id=$2 OR stream_id=$3) ORDER BY created_at DESC LIMIT 3", [x.schoolId, x.learnerId, x.streamId]);
+      for (const r of n) facts.push(`Notice: ${r.title}`); for (const r of l) facts.push(`Letter: ${r.title}`);
+      answer = facts.length ? "Latest from the school:" : "There are no current notices or letters.";
+    } else answer = `I can answer about ${name}'s ${x.viewer === "guardian" ? "fees, " : ""}exam results, attendance, boarding and exeat, today's timetable, assignments, and notices or letters. I only use the school's records for ${name}.`;
+    await audit(db, { actor: c.get("user")!.id, school: x.schoolId, action: "assistant.asked", type: "learner", id: x.learnerId });
+    return c.json({ answer, facts, source: "school records", ai: false });
+  };
+  app.post("/api/parent/children/:lid/ask", requireUser(), async (c) => assistant(c, await guardianCtx(c)));
+  app.post("/api/learner/me/ask", requireUser(), async (c) => assistant(c, await learnerCtx(c)));
   both("/home", home);
+  registerCampus(app, d, { both: both as any, guardianCtx, learnerCtx, gate: gate as any });
 }

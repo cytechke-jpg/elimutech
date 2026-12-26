@@ -4,6 +4,7 @@ import { featureFlags } from "./config";
 import type { Db } from "./db";
 import { isDatabaseUnavailable } from "./db";
 import type { Mailer } from "./mailer";
+import { smsFrom, type SmsSender } from "./sms";
 import type { ObjectStore } from "./storage";
 import { HttpError, clientIp, memoryLimiter } from "./http";
 import type { Vars } from "./authz";
@@ -18,15 +19,16 @@ import { registerGuide } from "./routes/guide";
 import { registerResources } from "./routes/resources";
 import { registerSchoolLife } from "./routes/school-life";
 import { registerAdmin } from "./routes/admin";
+import { registerControl } from "./routes/control";
 
 export type Deps = {
-  env: Env; db: Db; mailer: Mailer; store: ObjectStore; flags: Record<Feature, boolean>;
+  env: Env; db: Db; mailer: Mailer; sms: SmsSender; store: ObjectStore; flags: Record<Feature, boolean>;
   limit: { api: ReturnType<typeof memoryLimiter>; auth: ReturnType<typeof memoryLimiter>; guide: ReturnType<typeof memoryLimiter>; public: ReturnType<typeof memoryLimiter> };
   ip: (c: any) => string;
 };
 
-export function makeDeps(p: { env: Env; db: Db; mailer: Mailer; store: ObjectStore }): Omit<Deps, "ip"> {
-  return { ...p, flags: featureFlags(p.env), limit: { api: memoryLimiter(600, 60), auth: memoryLimiter(20, 60), guide: memoryLimiter(40, 60), public: memoryLimiter(10, 60) } };
+export function makeDeps(p: { env: Env; db: Db; mailer: Mailer; store: ObjectStore; sms?: SmsSender }): Omit<Deps, "ip"> {
+  return { ...p, sms: p.sms ?? smsFrom(p.env), flags: featureFlags(p.env), limit: { api: memoryLimiter(600, 60), auth: memoryLimiter(20, 60), guide: memoryLimiter(40, 60), public: memoryLimiter(10, 60) } };
 }
 
 export function createApp(base: Omit<Deps, "ip">) {
@@ -79,7 +81,7 @@ export function createApp(base: Omit<Deps, "ip">) {
   };
   app.get("/healthz", ready); app.get("/readyz", ready);
 
-  app.get("/api/config", (c) => c.json({ product: "ElimuTecH", features: deps.flags, staffMfaRequired: deps.env.REQUIRE_STAFF_MFA === "true", locales: ["en", "sw"] }, 200, { "Cache-Control": "public, max-age=60" }));
+  app.get("/api/config", (c) => c.json({ product: "ElimuTecH", features: deps.flags, staffMfaRequired: deps.env.REQUIRE_STAFF_MFA === "true", locales: ["en", "sw"], adminPath: deps.env.ADMIN_PATH || "admin" }, 200, { "Cache-Control": "public, max-age=60" }));
 
   registerAuth(app, deps);
   registerSchools(app, deps);
@@ -92,5 +94,6 @@ export function createApp(base: Omit<Deps, "ip">) {
   registerResources(app, deps);
   registerSchoolLife(app, deps);
   registerAdmin(app, deps);
+  registerControl(app, deps);
   return app;
 }

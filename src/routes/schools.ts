@@ -165,7 +165,7 @@ export function registerSchools(app: Hono<{ Variables: Vars }>, d: Deps) {
   app.get("/api/schools/:sid/settings", requireUser(), requireSchool("school_admin"), async (c) => c.json({ settings: (await db.one("SELECT settings FROM schools WHERE id=$1", [sid(c)])).settings }));
   app.put("/api/schools/:sid/settings", requireUser(), requireSchool("school_admin"), async (c) => {
     const b = await body(c), cur = (await db.one("SELECT settings FROM schools WHERE id=$1", [sid(c)])).settings;
-    const next = { ...cur, ...Object.fromEntries(["digest_enabled", "explain_enabled", "learner_access"].filter((k) => typeof b[k] === "boolean").map((k) => [k, b[k]])) };
+    const next = { ...cur, ...Object.fromEntries(["digest_enabled", "explain_enabled", "learner_access", "report_rank", "student_login_otp"].filter((k) => typeof b[k] === "boolean").map((k) => [k, b[k]])) };
     await db.q("UPDATE schools SET settings=$2 WHERE id=$1", [sid(c), JSON.stringify(next)]);
     await audit(db, { actor: c.get("user")!.id, school: sid(c), action: "settings.updated", detail: next });
     return c.json({ settings: next });

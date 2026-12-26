@@ -49,6 +49,7 @@ export class Client {
   get = (u: string) => this.call("GET", u);
   post = (u: string, json: any = {}) => this.call("POST", u, { json });
   put = (u: string, json: any = {}) => this.call("PUT", u, { json });
+  delete = (u: string) => this.call("DELETE", u);
   async refreshCsrf() { const r = await this.get("/api/auth/me"); this.csrf = r.data.csrfToken || ""; return r.data; }
   async login(email: string, password: string, totpSecret?: string) {
     const r = await this.post("/api/auth/login", { email, password, ...(totpSecret ? { totp: totp(totpSecret) } : {}) });
@@ -73,7 +74,7 @@ export async function createWorld(env: Record<string, string> = {}) {
   const mailer = new MemoryMailer();
   const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), "elimutech-test-"));
   const store = new LocalStore(storeDir);
-  const fullEnv = { NODE_ENV: "test", PUBLIC_ORIGIN: ORIGIN, TRUSTED_PROXY_HOPS: "1", MAIL_DRIVER: "memory", ...env };
+  const fullEnv = { NODE_ENV: "test", PUBLIC_ORIGIN: ORIGIN, TRUSTED_PROXY_HOPS: "1", MAIL_DRIVER: "memory", SMS_DRIVER: "memory", ...env };
   const deps = makeDeps({ env: fullEnv, db, mailer, store });
   (deps as any).limit.auth = { take: () => true };   // limiter has its own tests; keep other tests deterministic
   (deps as any).limit.api = { take: () => true };
@@ -155,6 +156,6 @@ export async function createWorld(env: Record<string, string> = {}) {
     return { taskId: task.data.id as string, reportId: gen.data.reportId as string, versionId: gen.data.versionId as string };
   }
 
-  return { db, app, client, mailer, store, storeDir, user, idOf, lastLink, school, guardian, publishedReport, PASSWORD, env: fullEnv, dbUrl: dbInfo.url,
+  return { db, app, client, mailer, sms: (deps as any).sms, store, storeDir, user, idOf, lastLink, school, guardian, publishedReport, PASSWORD, env: fullEnv, dbUrl: dbInfo.url,
     async close() { await db.close(); await dbInfo.drop(); fs.rmSync(storeDir, { recursive: true, force: true }); } };
 }

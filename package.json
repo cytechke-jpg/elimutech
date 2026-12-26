@@ -16,7 +16,8 @@
     "seed:reference": "node --import tsx scripts/seed-reference.ts",
     "digest": "node --import tsx scripts/run-digest.ts",
     "check": "tsc --noEmit",
-    "test": "node --import tsx --test --test-force-exit --test-timeout=120000 tests/*.test.ts"
+    "test": "node --import tsx --test --test-force-exit --test-timeout=120000 tests/*.test.ts",
+    "hash-password": "tsx scripts/hash-password.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.700.0",
@@ -24,12 +25,16 @@
     "bcryptjs": "^3.0.2",
     "dotenv": "^18.0.10",
     "hono": "^4.6.0",
+    "pdfkit": "^0.21.0",
     "pg": "^8.13.0",
+    "ssh2-sftp-client": "^13.0.1",
     "tsx": "^4.19.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "@types/pdfkit": "^0.17.7",
     "@types/pg": "^8.11.0",
+    "@types/ssh2-sftp-client": "^9.0.6",
     "typescript": "^5.6.0"
   }
 }

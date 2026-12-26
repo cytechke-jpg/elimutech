@@ -21,8 +21,12 @@ export function validateConfig(env: Env): string[] {
     if (env.STORAGE_DRIVER === "s3" && !(env.S3_BUCKET && env.S3_ACCESS_KEY_ID && env.S3_SECRET_ACCESS_KEY)) p.push("S3_BUCKET, S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY are required.");
     if (env.REQUIRE_STAFF_MFA !== "true") p.push("REQUIRE_STAFF_MFA=true is a production launch requirement.");
     if (env.MAIL_DRIVER === "memory") p.push("MAIL_DRIVER=memory is not allowed in production.");
+    if (env.SMS_DRIVER === "memory") p.push("SMS_DRIVER=memory is not allowed in production.");
     if (/dingasoko|shamba/i.test(`${env.DATABASE_URL} ${env.S3_BUCKET || ""}`)) p.push("DATABASE_URL/S3_BUCKET look like the DingaSoko marketplace. ElimuTecH needs its own database and bucket.");
   }
+  if (env.ADMIN_BOOTSTRAP_EMAIL && !normaliseEmail(env.ADMIN_BOOTSTRAP_EMAIL)) p.push("ADMIN_BOOTSTRAP_EMAIL is not a valid email address.");
+  if (env.ADMIN_BOOTSTRAP_EMAIL && !/^\$2[aby]\$\d\d\$.{53}$/.test(env.ADMIN_BOOTSTRAP_PASSWORD_HASH || "")) p.push("ADMIN_BOOTSTRAP_PASSWORD_HASH must be a bcrypt hash (run: npm run hash-password). Never put the plain password in the environment.");
+  if (env.ADMIN_PATH && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(env.ADMIN_PATH)) p.push("ADMIN_PATH must be lowercase letters, digits and dashes (e.g. admin or school-office).");
   return p;
 }
 

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { Hono } from "hono";
 import { setCookie, deleteCookie } from "hono/cookie";
 import bcrypt from "bcryptjs";
@@ -7,6 +8,7 @@ import { HttpError, body, text, oneOf, bad, forbidden } from "../http";
 import { normaliseEmail } from "../config";
 import { randomToken, sha256, sixDigits, newTotpSecret, verifyTotp, safeEqual } from "../crypto";
 import { wrapMail } from "../mailer";
+import { issueOtp, verifyOtp } from "../otp";
 import { audit } from "../audit";
 
 const STAFF = ["school_admin", "assessment_lead", "teacher"];
@@ -209,6 +211,98 @@ export function registerAuth(app: Hono<{ Variables: Vars }>, d: Deps) {
     });
     if (!signedIn) await startSession(c, user!.id, false, STAFF.includes(inv.role));
     return c.json({ ok: true, schoolId: inv.school_id, role: inv.role });
+  });
+
+  // ---- Students: school code + admission number + password; first-time activation with a one-time code from the school ----
+  const findLearner = (schoolCode: unknown, admission: unknown) => db.one(
+    `SELECT l.id, l.school_id, l.user_id, l.first_name, l.last_name FROM learners l JOIN schools s ON s.id=l.school_id
+      WHERE s.login_code = lower($1) AND lower(l.admission_no) = lower($2) AND l.status='active' AND s.status='active'`, [String(schoolCode ?? "").trim(), String(admission ?? "").trim()]);
+
+  app.post("/api/auth/student-login", async (c) => {
+    guardAuth(c, "student-login");
+    const b = await body(c), generic = new HttpError(401, "School code, admission number or password is not correct.", "bad_credentials");
+    const l = await findLearner(b.school_code, b.admission_no);
+    const u = l?.user_id ? await db.one("SELECT * FROM users WHERE id=$1", [l.user_id]) : null;
+    if (!l || !u) { await bcrypt.compare(String(b.password || ""), DUMMY_HASH); throw generic; }
+    if (u.locked_until && new Date(u.locked_until) > new Date()) throw new HttpError(429, "Too many wrong passwords. Try again in 15 minutes.", "locked");
+    if (!(await bcrypt.compare(String(b.password || ""), u.password_hash))) {
+      const failed = u.failed_attempts + 1;
+      if (failed >= 5) await db.q("UPDATE users SET failed_attempts=0, locked_until = now() + interval '15 minutes' WHERE id=$1", [u.id]);
+      else await db.q("UPDATE users SET failed_attempts=$2 WHERE id=$1", [u.id, failed]);
+      throw generic;
+    }
+    if (u.status !== "active") throw forbidden("This account is suspended. Contact your school.");
+    await db.q("UPDATE users SET failed_attempts=0, locked_until=NULL WHERE id=$1", [u.id]);
+    const sch = await db.one("SELECT settings FROM schools WHERE id=$1", [l.school_id]);
+    if (sch.settings?.student_login_otp !== false) {
+      // Second step: a one-time code goes to the family contact the school holds. No session exists until it is entered.
+      const o = await issueOtp(d, { purpose: "student_login", schoolId: l.school_id, learnerId: l.id, userId: u.id });
+      if (!o) throw new HttpError(409, "Your school has no family phone or email on file for you, so a sign-in code cannot be sent. Please ask the school office.", "no_contact");
+      await audit(db, { actor: u.id, school: l.school_id, action: "auth.student_otp_sent" });
+      return c.json({ otp_required: true, challenge_id: o.challenge_id, sent_to: o.sent_to });
+    }
+    await startSession(c, u.id, false, false);
+    await audit(db, { actor: u.id, school: l.school_id, action: "auth.student_login" });
+    return c.json({ ok: true });
+  });
+  app.post("/api/auth/student-login/verify", async (c) => {
+    guardAuth(c, "student-otp");
+    const b = await body(c), ch = await verifyOtp(d, "student_login", b.challenge_id, b.code);
+    if (!ch.user_id) throw new HttpError(400, "That code is not correct or has expired.", "bad_otp");
+    const u = await db.one("SELECT id, status FROM users WHERE id=$1", [ch.user_id]);
+    if (!u || u.status !== "active") throw forbidden("This account is suspended. Contact your school.");
+    await startSession(c, u.id, false, false);
+    await audit(db, { actor: u.id, school: ch.school_id, action: "auth.student_login" });
+    return c.json({ ok: true });
+  });
+  // Forgotten student password: a code to the family contact, then a new password. The answer never reveals whether the learner exists.
+  app.post("/api/auth/student-forgot", async (c) => {
+    guardAuth(c, "student-forgot");
+    const b = await body(c), l = await findLearner(b.school_code, b.admission_no);
+    const fake = { challenge_id: crypto.randomUUID(), sent_to: [] as string[] };
+    if (!l || !l.user_id) return c.json({ ok: true, ...fake });
+    const o = await issueOtp(d, { purpose: "student_reset", schoolId: l.school_id, learnerId: l.id, userId: l.user_id }).catch((e) => { if (e?.status === 429) throw e; return null; });
+    await audit(db, { actor: l.user_id, school: l.school_id, action: "auth.student_reset_requested", detail: { sent: !!o } });
+    return c.json({ ok: true, ...(o ?? fake) });
+  });
+  app.post("/api/auth/student-reset", async (c) => {
+    guardAuth(c, "student-reset");
+    const b = await body(c), password = String(b.password || "");
+    if (password.length < 10) throw bad("Password must have at least 10 characters.");
+    const ch = await verifyOtp(d, "student_reset", b.challenge_id, b.code);
+    if (!ch.user_id) throw new HttpError(400, "That code is not correct or has expired.", "bad_otp");
+    await db.q("UPDATE users SET password_hash=$2, failed_attempts=0, locked_until=NULL WHERE id=$1", [ch.user_id, await bcrypt.hash(password, 12)]);
+    await db.q("UPDATE sessions SET revoked_at = now() WHERE user_id=$1 AND revoked_at IS NULL", [ch.user_id]);
+    await audit(db, { actor: ch.user_id, school: ch.school_id, action: "auth.student_password_reset" });
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/auth/student-activate", async (c) => {
+    guardAuth(c, "student-activate");
+    const b = await body(c), bad_ = new HttpError(400, "That activation code is not correct or has expired. Ask your school for a new one.", "bad_code");
+    const password = String(b.password || "");
+    if (password.length < 10) throw bad("Password must have at least 10 characters.");
+    const l = await findLearner(b.school_code, b.admission_no);
+    if (!l) { await bcrypt.compare("x", DUMMY_HASH); throw bad_; }
+    const row = await db.one("SELECT id, code_hash, attempts, kind FROM learner_activation_codes WHERE learner_id=$1 AND used_at IS NULL AND expires_at > now() ORDER BY created_at DESC LIMIT 1", [l.id]);
+    if (!row || row.attempts >= 5 || (l.user_id ? row.kind !== "reset" : row.kind !== "activate")) throw bad_;
+    if (!safeEqual(row.code_hash, sha256(`${l.id}:${String(b.code || "").trim().toUpperCase()}`))) { await db.q("UPDATE learner_activation_codes SET attempts=attempts+1 WHERE id=$1", [row.id]); throw bad_; }
+    const hash = await bcrypt.hash(password, 12);
+    if (l.user_id) { // school-issued reset code for an existing student account
+      await db.tx(async (t) => { await t.q("UPDATE users SET password_hash=$2, failed_attempts=0, locked_until=NULL WHERE id=$1", [l.user_id, hash]); await t.q("UPDATE sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL", [l.user_id]); await t.q("UPDATE learner_activation_codes SET used_at=now() WHERE id=$1", [row.id]); await audit(t, { actor: l.user_id, school: l.school_id, action: "auth.student_password_reset_by_school" }); });
+      return c.json({ ok: true, reset: true });
+    }
+    const userId = await db.tx(async (t) => {
+      // The address is a placeholder that cannot receive mail; students sign in with the school code and admission number.
+      const u = await t.one("INSERT INTO users (email, name, password_hash, email_verified_at) VALUES ($1,$2,$3, now()) RETURNING id", [`learner-${l.id}@students.invalid`, `${l.first_name} ${l.last_name}`.slice(0, 80), hash]);
+      await t.q("UPDATE learners SET user_id=$2 WHERE id=$1 AND user_id IS NULL", [l.id, u.id]);
+      await t.q("INSERT INTO school_memberships (school_id, user_id, role, granted_by) VALUES ($1,$2,'learner',$2)", [l.school_id, u.id]);
+      await t.q("UPDATE learner_activation_codes SET used_at=now() WHERE id=$1", [row.id]);
+      await audit(t, { actor: u.id, school: l.school_id, action: "auth.student_activated", type: "learner", id: l.id });
+      return u.id;
+    });
+    await startSession(c, userId, false, false);
+    return c.json({ ok: true });
   });
 
   // ---- Support (simple, no learner data requested) ----
